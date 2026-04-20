@@ -46,7 +46,14 @@ def _article_list_label(a: dict) -> str:
 
 
 def main() -> None:
-    db.init_db()
+    try:
+        db.init_db()
+    except Exception as e:
+        st.error(
+            f"MongoDB 연결에 실패했습니다. `.streamlit/secrets.toml`에 "
+            f"`MONGO_URI`가 있는지 확인하세요.\n\n{e}"
+        )
+        st.stop()
 
     st.title("⚛️ 원자력 전문 매체 인텔리전스")
     st.caption(
@@ -107,11 +114,7 @@ def main() -> None:
 
     search_q = st.session_state.get("search_keywords", "")
 
-    conn = db.get_connection()
-    try:
-        all_rows = db.get_all_articles(conn)
-    finally:
-        conn.close()
+    all_rows = db.get_all_articles()
 
     articles = db.search_articles(all_rows, search_q)
     articles = [a for a in articles if _article_meets_min_year(a, WNN_MIN_ARTICLE_YEAR)]
@@ -145,9 +148,7 @@ def main() -> None:
             label_visibility="collapsed",
         )
 
-    conn = db.get_connection()
-    a = db.get_article_by_id(conn, sel_id) if sel_id is not None else None
-    conn.close()
+    a = db.get_article_by_id(sel_id) if sel_id is not None else None
 
     with col_read:
         if not a:
@@ -158,19 +159,13 @@ def main() -> None:
         if not summary_ko:
             try:
                 with st.spinner("3줄 요약을 만들고 있습니다…"):
-                    c = db.get_connection()
-                    try:
-                        translate_and_save_detail_summary(c, int(sel_id))
-                    finally:
-                        c.close()
+                    translate_and_save_detail_summary(int(sel_id))
             except Exception as e:
                 st.error(f"요약 자동 생성에 실패했습니다: {e}")
                 return
             st.rerun()
 
-        conn = db.get_connection()
-        a = db.get_article_by_id(conn, sel_id)
-        conn.close()
+        a = db.get_article_by_id(sel_id)
         if not a:
             return
 
@@ -217,11 +212,7 @@ def main() -> None:
                 key=f"full_tr_{sel_id}",
             ):
                 with st.spinner("전체 번역 중…"):
-                    c = db.get_connection()
-                    try:
-                        translate_and_save_full_article(c, int(sel_id))
-                    finally:
-                        c.close()
+                    translate_and_save_full_article(int(sel_id))
                 st.session_state[show_full_key] = True
                 st.rerun()
 

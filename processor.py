@@ -5,7 +5,6 @@ deep-translator(Google) — 수집 시 제목·3줄 요약 저장, 본문 전체
 from __future__ import annotations
 
 import re
-import sqlite3
 import time
 from collections.abc import Callable
 from typing import Any
@@ -212,9 +211,9 @@ def make_three_line_summary(
     return out if normalize_summary_text(out) else "(번역 결과가 비어 있습니다. 잠시 후 다시 시도해 주세요.)"
 
 
-def translate_and_save_detail_summary(conn: sqlite3.Connection, article_id: int) -> None:
+def translate_and_save_detail_summary(article_id: int) -> None:
     """본문 일부를 읽어 3줄 요약을 DB에 저장 (빈 요약 보강용)."""
-    row = db.get_article_by_id(conn, article_id)
+    row = db.get_article_by_id(article_id)
     if not row:
         return
     link = row["link"]
@@ -225,12 +224,12 @@ def translate_and_save_detail_summary(conn: sqlite3.Connection, article_id: int)
     summary_ko = normalize_summary_text(summary_ko) or (
         "(요약 결과가 비었습니다. 잠시 후 다시 시도해 주세요.)"
     )
-    db.update_summary_ko(conn, article_id, summary_ko)
+    db.update_summary_ko(article_id, summary_ko)
 
 
-def translate_and_save_full_article(conn: sqlite3.Connection, article_id: int) -> None:
+def translate_and_save_full_article(article_id: int) -> None:
     """버튼 클릭 시: 제목·본문 전체 번역 후 DB 반영."""
-    row = db.get_article_by_id(conn, article_id)
+    row = db.get_article_by_id(article_id)
     if not row:
         return
     link = row["link"]
@@ -240,13 +239,13 @@ def translate_and_save_full_article(conn: sqlite3.Connection, article_id: int) -
     if not paragraphs:
         body = _translate_plain(row.get("title") or "")
         db.update_full_translation(
-            conn, article_id, translate_title(title_en), body
+            article_id, translate_title(title_en), body
         )
         return
 
     t_title = translate_title(title_en)
     t_body = translate_article_paragraphs(paragraphs)
-    db.update_full_translation(conn, article_id, t_title, t_body)
+    db.update_full_translation(article_id, t_title, t_body)
 
 
 def process_new_articles(
@@ -256,7 +255,6 @@ def process_new_articles(
     """WNN 신규 기사: 제목 번역 + 본문 일부로 3줄 요약 저장. 본문 전체 번역만 UI 버튼."""
     db.init_db()
     items = scrape_all_rss()
-    conn = db.get_connection()
     stats: dict[str, Any] = {
         "scraped": len(items),
         "inserted": 0,
@@ -264,10 +262,7 @@ def process_new_articles(
         "skipped_too_old": 0,
     }
 
-    existing_links = {
-        row[0]
-        for row in conn.execute("SELECT link FROM articles").fetchall()
-    }
+    existing_links = db.fetch_existing_links()
     pending: list[dict[str, Any]] = []
     for it in items:
         if it["link"] in existing_links:
@@ -328,7 +323,6 @@ def process_new_articles(
         )
 
         row_id = db.insert_article(
-            conn,
             source="WNN",
             title=it["title"],
             link=link,
@@ -345,5 +339,4 @@ def process_new_articles(
 
         time.sleep(0.5)
 
-    conn.close()
     return stats

@@ -1,80 +1,102 @@
-"""SQLite 기사 저장소: data/articles.db"""
+"""
+MongoDB Atlas (pymongo) 기사 저장소.
 
-import os
-import sqlite3
-from typing import Any
+- 데이터베이스: nuclear_news
+- 컬렉션: articles
+- 연결 문자열: st.secrets["MONGO_URI"] 또는 환경 변수 MONGO_URI
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "data", "articles.db")
-
-_CREATE_ARTICLES_SQL = """
-CREATE TABLE articles (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    source TEXT NOT NULL,
-    title TEXT NOT NULL,
-    link TEXT NOT NULL UNIQUE,
-    published_date TEXT,
-    country TEXT,
-    summary_ko TEXT,
-    translated_title TEXT,
-    translated_content TEXT
-)
+[Atlas 설정 요약]
+1) 클러스터 생성 후 Database Access에서 DB 사용자 생성
+2) Network Access에서 IP 허용(로컬은 0.0.0.0/0 또는 현재 IP)
+3) Connect → Drivers에서 URI 복사 (mongodb+srv://...)
+4) link 필드에 unique 인덱스를 두어 동일 URL 중복 삽입 방지 (init_db에서 생성)
+5) 정수 id 발급용 counters 컬렉션(_id: "articles", seq) 사용
 """
 
+from __future__ import annotations
 
-def _ensure_data_dir() -> None:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+from typing import Any
 
+from pymongo import MongoClient, ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
-def get_connection() -> sqlite3.Connection:
-    _ensure_data_dir()
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+DB_NAME = "nuclear_news"
+COLLECTION_ARTICLES = "articles"
+COLLECTION_COUNTERS = "counters"
 
-
-def _table_columns(conn: sqlite3.Connection, table: str = "articles") -> set[str]:
-    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
-    return {r[1] for r in rows}
+_client: MongoClient | None = None
 
 
-def _migrate_schema(conn: sqlite3.Connection) -> None:
-    cols = _table_columns(conn)
-    if "summary_ko" in cols:
-        return
+def _get_mongo_uri() -> str:
+    """환경 변수 우선(로컬 CLI), 없으면 Streamlit secrets."""
+    import os
 
-    conn.execute("ALTER TABLE articles RENAME TO articles_legacy")
-    conn.executescript(_CREATE_ARTICLES_SQL)
-    conn.execute(
-        """
-        INSERT INTO articles
-            (id, source, title, link, published_date, country, summary_ko, translated_title, translated_content)
-        SELECT id, source, title, link, published_date, country, '', translated_title, translated_content
-        FROM articles_legacy
-        """
-    )
-    conn.execute("DROP TABLE articles_legacy")
-
-
-def init_db(conn: sqlite3.Connection | None = None) -> None:
-    own = conn is None
-    if own:
-        conn = get_connection()
+    u = os.environ.get("MONGO_URI")
+    if u:
+        return u.strip()
     try:
-        exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='articles'"
-        ).fetchone()
-        if not exists:
-            conn.executescript(_CREATE_ARTICLES_SQL)
-        else:
-            _migrate_schema(conn)
-        conn.commit()
-    finally:
-        if own:
-            conn.close()
+        import streamlit as st
+
+        return str(st.secrets["MONGO_URI"]).strip()
+    except Exception as e:
+        raise RuntimeError(
+            "MONGO_URI 가 필요합니다. .streamlit/secrets.toml 또는 환경 변수를 설정하세요."
+        ) from e
+
+
+def get_mongo_client() -> MongoClient:
+    global _client
+    if _client is None:
+        _client = MongoClient(_get_mongo_uri(), serverSelectionTimeoutMS=10000)
+    return _client
+
+
+def get_collection():
+    return get_mongo_client()[DB_NAME][COLLECTION_ARTICLES]
+
+
+def reset_client_cache() -> None:
+    global _client
+    _client = None
+
+
+def _normalize_doc(doc: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not doc:
+        return None
+    out = dict(doc)
+    if "_id" in out:
+        out["id"] = int(out.pop("_id"))
+    elif "id" in out:
+        out["id"] = int(out["id"])
+    return out
+
+
+def _next_article_seq() -> int:
+    db = get_mongo_client()[DB_NAME]
+    r = db[COLLECTION_COUNTERS].find_one_and_update(
+        {"_id": "articles"},
+        {"$inc": {"seq": 1}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    if r is None or "seq" not in r:
+        raise RuntimeError("counters 시퀀스를 읽을 수 없습니다.")
+    return int(r["seq"])
+
+
+def verify_mongo_connection() -> None:
+    """클러스터 ping 및 articles 컬렉션·인덱스 준비."""
+    client = get_mongo_client()
+    client.admin.command("ping")
+    coll = get_collection()
+    coll.create_index("link", unique=True)
+
+
+def init_db() -> None:
+    verify_mongo_connection()
 
 
 def insert_article(
-    conn: sqlite3.Connection,
     source: str,
     title: str,
     link: str,
@@ -85,89 +107,93 @@ def insert_article(
     translated_content: str | None = None,
 ) -> int | None:
     """
-    기사 1건 삽입. 동일 link가 이미 있으면 무시하고 None 반환.
+    기사 1건 삽입. 동일 link가 이미 있으면 None 반환.
+    (find_one 후 insert + unique 인덱스로 이중 방지)
     """
-    try:
-        cur = conn.execute(
-            """
-            INSERT INTO articles
-            (source, title, link, published_date, country, summary_ko, translated_title, translated_content)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                source,
-                title,
-                link,
-                published_date,
-                country,
-                summary_ko,
-                translated_title,
-                translated_content,
-            ),
-        )
-        conn.commit()
-        return int(cur.lastrowid)
-    except sqlite3.IntegrityError:
-        conn.rollback()
+    coll = get_collection()
+    if coll.find_one({"link": link}, projection={"_id": 1}):
         return None
+
+    new_id = _next_article_seq()
+    doc: dict[str, Any] = {
+        "_id": new_id,
+        "id": new_id,
+        "source": source,
+        "title": title,
+        "link": link,
+        "published_date": published_date,
+        "country": country,
+        "summary_ko": summary_ko,
+        "translated_title": translated_title,
+        "translated_content": translated_content,
+    }
+    try:
+        coll.insert_one(doc)
+    except DuplicateKeyError:
+        return None
+    return new_id
 
 
 def update_full_translation(
-    conn: sqlite3.Connection,
     article_id: int,
     translated_title: str,
     translated_content: str,
 ) -> None:
-    conn.execute(
-        """
-        UPDATE articles
-        SET translated_title = ?, translated_content = ?
-        WHERE id = ?
-        """,
-        (translated_title, translated_content, article_id),
+    get_collection().update_one(
+        {"id": article_id},
+        {
+            "$set": {
+                "translated_title": translated_title,
+                "translated_content": translated_content,
+            }
+        },
     )
-    conn.commit()
 
 
-def update_summary_ko(
-    conn: sqlite3.Connection, article_id: int, summary_ko: str
-) -> None:
-    conn.execute(
-        "UPDATE articles SET summary_ko = ? WHERE id = ?",
-        (summary_ko, article_id),
+def update_summary_ko(article_id: int, summary_ko: str) -> None:
+    get_collection().update_one(
+        {"id": article_id},
+        {"$set": {"summary_ko": summary_ko}},
     )
-    conn.commit()
 
 
-def update_published_date(
-    conn: sqlite3.Connection, article_id: int, published_date: str | None
-) -> None:
-    conn.execute(
-        "UPDATE articles SET published_date = ? WHERE id = ?",
-        (published_date, article_id),
+def update_published_date(article_id: int, published_date: str | None) -> None:
+    get_collection().update_one(
+        {"id": article_id},
+        {"$set": {"published_date": published_date}},
     )
-    conn.commit()
 
 
-def get_article_by_id(conn: sqlite3.Connection, article_id: int) -> dict[str, Any] | None:
-    row = conn.execute(
-        "SELECT * FROM articles WHERE id = ?", (article_id,)
-    ).fetchone()
-    return dict(row) if row else None
+def get_article_by_id(article_id: int) -> dict[str, Any] | None:
+    doc = get_collection().find_one({"id": article_id})
+    return _normalize_doc(doc)
 
 
-def link_exists(conn: sqlite3.Connection, link: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM articles WHERE link = ? LIMIT 1", (link,)
-    ).fetchone()
-    return row is not None
+def link_exists(link: str) -> bool:
+    return get_collection().find_one({"link": link}, projection={"_id": 1}) is not None
 
 
-def get_all_articles(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        "SELECT * FROM articles ORDER BY published_date DESC, id DESC"
-    ).fetchall()
-    return [dict(r) for r in rows]
+def fetch_existing_links() -> set[str]:
+    out: set[str] = set()
+    for d in get_collection().find({}, projection={"link": 1}):
+        lk = d.get("link")
+        if lk:
+            out.add(lk)
+    return out
+
+
+def get_all_articles() -> list[dict[str, Any]]:
+    cur = get_collection().find({}).sort(
+        [("published_date", -1), ("id", -1)]
+    )
+    return [x for x in (_normalize_doc(d) for d in cur) if x is not None]
+
+
+def get_articles_by_country(country: str) -> list[dict[str, Any]]:
+    cur = get_collection().find({"country": country}).sort(
+        [("published_date", -1), ("id", -1)]
+    )
+    return [x for x in (_normalize_doc(d) for d in cur) if x is not None]
 
 
 def search_articles(
